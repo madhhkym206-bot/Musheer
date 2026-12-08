@@ -1,0 +1,135 @@
+name: Build Musheer PRO 1.3.17 APK
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: musheer-pro-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and build Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK 35
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      - name: Verify project files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f app/build.gradle.kts
+          test -f app/src/main/AndroidManifest.xml
+          test -f app/src/main/res/xml/musheer_accessibility_service.xml
+          grep -q 'compileSdk = 35' app/build.gradle.kts
+          grep -q 'versionName = "1.3.17"' app/build.gradle.kts
+          echo 'Project layout and version verified.'
+
+      - name: Validate bundled native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import sys
+
+          root = Path('app/src/main/jniLibs')
+          expected = {
+              'arm64-v8a': (2, 183),
+              'armeabi-v7a': (1, 40),
+              'x86_64': (2, 62),
+              'x86': (1, 3),
+          }
+
+          binaries = list(root.rglob('*.so')) if root.exists() else []
+
+          for path in binaries:
+              abi = path.parent.name
+
+              if abi not in expected:
+                  sys.exit(f'Unsupported ABI folder: {path}')
+
+              if not (path.name.startswith('lib') and path.name.endswith('.so')):
+                  sys.exit(f'Invalid native library name: {path}')
+
+              data = path.read_bytes()[:64]
+
+              if len(data) < 20 or data[:4] != b'\x7fELF':
+                  sys.exit(f'Invalid ELF header: {path}')
+
+              elf_class, encoding = data[4], data[5]
+
+              if encoding not in (1, 2):
+                  sys.exit(f'Invalid ELF byte order: {path}')
+
+              byte_order = 'little' if encoding == 1 else 'big'
+              machine = int.from_bytes(data[18:20], byte_order)
+
+              if (elf_class, machine) != expected[abi]:
+                  sys.exit(f'ABI mismatch: {path}')
+
+          print(f'Validated {len(binaries)} native libraries.')
+          PYCODE
+
+      - name: Run tests and build APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          java -version
+          gradle --version
+
+          gradle --no-daemon --stacktrace --warning-mode all \
+            clean :app:testDebugUnitTest :app:assembleDebug
+
+          test -s app/build/outputs/apk/debug/app-debug.apk
+
+          sha256sum app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: Musheer-PRO-1.3.17-test-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: Musheer-PRO-1.3.17-Android-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
